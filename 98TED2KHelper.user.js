@@ -1,7 +1,7 @@
 ﻿// ==UserScript==
 // @name         98T-Helper
 // @namespace    https://www.sehuatang.net
-// @version      1.2.6
+// @version      1.3
 // @description  98堂增强脚本
 // @author       98堂
 // @match        https://*.sehuatang.net/*
