@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         98堂提取ED2K
-// @namespace    local.sehuatang.thread.filter
-// @version      1.3.1
+// @namespace    sehuatang.thread.filter
+// @version      1.3.2
 // @description  防盗链穿透+双引擎降级；深度扫描网页与TXT附件，【严格只提取】包含有效特征的ed2k与磁力链接，自动抛弃无用文本。
 // @match        *://sehuatang.org/*
 // @match        *://*.sehuatang.org/*
@@ -18,6 +18,7 @@
 // @orginalURL   https://raw.githubusercontent.com/jivei/Surge/refs/heads/main/sehuatang.js
 // @updateURL    https://raw.githubusercontent.com/jivei/Surge/refs/heads/main/sehuatang.js
 // ==/UserScript==
+
 
 (function () {
   'use strict';
@@ -46,12 +47,17 @@
     return (el?.textContent || '').replace(/\s+/g, ' ').trim();
   }
 
-  function absUrl(href) {
+  function absUrl(href, base = location.href) {
     try {
-      return new URL(href, location.href).href;
+      return new URL(href, base).href;
     } catch {
       return href || '';
     }
+  }
+
+  function isIOS() {
+    return /iPhone|iPod|iPad/i.test(navigator.userAgent) ||
+      (/Macintosh/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
   }
 
   function uniqueBy(arr, keyFn) {
@@ -143,8 +149,8 @@
     style.textContent = `
       #${LAUNCHER_ID} {
         position: fixed;
-        right: 14px;
-        bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+        right: 12px;
+        bottom: calc(185px + env(safe-area-inset-bottom, 0px));
         z-index: 2147483646;
         border: 1px solid #555;
         background: #1f1f1f;
@@ -166,9 +172,9 @@
       #${PANEL_ID} {
         position: fixed;
         right: 12px;
-        bottom: calc(126px + env(safe-area-inset-bottom, 0px));
+        bottom: calc(230px + env(safe-area-inset-bottom, 0px));
         width: min(440px, calc(100vw - 24px));
-        max-height: 68vh;
+        max-height: 54vh;
         background: #111;
         color: #f5f5f5;
         border: 1px solid #444;
@@ -245,7 +251,7 @@
       }
 
       #${PANEL_ID} .tm-list {
-        max-height: 38vh;
+        max-height: 30vh;
         overflow: auto;
         padding: 8px 10px 12px;
         background: #101010;
@@ -431,14 +437,38 @@
     URL.revokeObjectURL(url);
   }
 
+  // 同步 DOM 复制（兼容 iOS Safari 点击瞬间手势权限，readonly 避免弹出软键盘）
+  function execCommandCopy(content) {
+    const ta = document.createElement('textarea');
+    ta.value = content;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;font-size:16px;border:0;padding:0;margin:0;';
+    (document.body || document.documentElement).appendChild(ta);
+    ta.focus({ preventScroll: true });
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  }
+
   async function copyText(content) {
+    const syncOk = execCommandCopy(content);
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(content);
+        return true;
+      } catch {}
+    }
+    if (syncOk) return true;
     if (typeof GM_setClipboard === 'function') {
       await GM_setClipboard(content);
-      return true;
-    }
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(content);
-      return true;
+      if (!isIOS()) return true;
     }
     throw new Error('clipboard unavailable');
   }
@@ -471,6 +501,28 @@
         }
       });
     });
+  }
+
+  function parseHtmlAndFindLinks(html, baseUrl, ed2kRegex, magnetRegex) {
+    const ed2kMatches = html.match(ed2kRegex) || [];
+    const magnetMatches = html.match(magnetRegex) || [];
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(html, 'text/html');
+
+    const txtLinks = Array.from(doc.querySelectorAll('a[href]'))
+      .filter(a => {
+        const href = a.getAttribute('href') || '';
+        const textContent = (a.textContent || '').toLowerCase();
+        return (href.includes('mod=attachment') && textContent.includes('.txt')) || href.toLowerCase().endsWith('.txt');
+      })
+      .map(a => absUrl(a.getAttribute('href'), baseUrl))
+      .filter(Boolean);
+
+    return {
+      ed2kMatches,
+      magnetMatches,
+      uniqueTxtLinks: [...new Set(txtLinks)]
+    };
   }
 
   function removePanel() {
@@ -529,7 +581,7 @@
     header.className = 'tm-head';
 
     const titleWrap = document.createElement('div');
-    titleWrap.textContent = '纯净ed2k/磁力提取器 (v1.2.1)';
+    titleWrap.textContent = '纯净ed2k/磁力提取器 (v1.2.3)';
 
     const headActions = document.createElement('div');
     headActions.className = 'tm-head-actions';
@@ -636,6 +688,8 @@
     document.body.appendChild(panel);
     STATE.panelOpen = true;
 
+    let pendingManualCopy = null;
+
     function getSelectedItems() {
       const checked = $$(`input[type="checkbox"][data-url]:checked`, panel);
       const checkedSet = new Set(checked.map(x => x.dataset.url));
@@ -707,10 +761,93 @@
     });
 
     async function doFetch(targetType) {
+      // 如果上一次超长批量异步复制被 iOS 拦截，第二次点击直接同步写入剪贴板
+      if (pendingManualCopy && pendingManualCopy.targetType === targetType) {
+        const { text: manualText, count, originalText: prevBtnText, btn } = pendingManualCopy;
+        pendingManualCopy = null;
+        btn.textContent = prevBtnText;
+        const ok = execCommandCopy(manualText);
+        if (navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(manualText).catch(() => {});
+        }
+        if (!isIOS() && typeof GM_setClipboard === 'function') {
+          try { GM_setClipboard(manualText); } catch {}
+        }
+        if (ok || navigator.clipboard?.writeText) {
+          const typeName = targetType === 'ed2k' ? 'ed2k' : (targetType === 'magnet' ? '磁力' : 'ed2k/磁力');
+          footer.style.color = '#bbb';
+          footer.textContent = `提取完成：共复制 ${count} 个纯净的 ${typeName} 链接到剪贴板。`;
+          if (targetType === 'ed2k' && panel.isConnected) {
+            removePanel();
+          }
+        }
+        return;
+      }
+      pendingManualCopy = null;
+
       const selected = getSelectedItems();
       if (!selected.length) {
         alert('没有选中的项');
         return;
+      }
+
+      const ed2kRegex = /ed2k:\/\/\|file\|.+?\|\d+\|[a-fA-F0-9]{32}\|(?:[^|\r\n"'<>]+\|)*\/?/gi;
+      const magnetRegex = /magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}(?:&[^\s"'<>]*)?/gi;
+      const typeName = targetType === 'ed2k' ? 'ed2k' : (targetType === 'magnet' ? '磁力' : 'ed2k/磁力');
+
+      // 1) 单帖同步直连通道：当前页本身已包含目标链接且无额外 TXT 附件时，0 延迟同步复制（100% 保留 iOS 点击手势权限）
+      if (selected.length === 1 && selected[0].url === location.href) {
+        const item = selected[0];
+        const syncParsed = parseHtmlAndFindLinks(document.documentElement.outerHTML, location.href, ed2kRegex, magnetRegex);
+        const syncEd2k = [...new Set(syncParsed.ed2kMatches)];
+        const syncMagnet = [...new Set(syncParsed.magnetMatches)];
+        const syncTarget = targetType === 'ed2k'
+          ? syncEd2k
+          : (targetType === 'magnet' ? syncMagnet : [...new Set([...syncEd2k, ...syncMagnet])]);
+
+        if (syncTarget.length > 0 && syncParsed.uniqueTxtLinks.length === 0) {
+          item.ed2k = syncEd2k;
+          item.magnet = syncMagnet;
+          const statusParts = [];
+          if (item.ed2k.length) statusParts.push(`${item.ed2k.length} ed2k`);
+          if (item.magnet.length) statusParts.push(`${item.magnet.length} 磁力`);
+          appendStatus(item, `[找到 ${statusParts.join(' / ')}]`, '#d4aa00');
+
+          const resultText = syncTarget.join('\n');
+          try {
+            await copyText(resultText);
+            footer.textContent = `提取完成：共复制 ${syncTarget.length} 个纯净的 ${typeName} 链接到剪贴板。`;
+            if (targetType === 'ed2k' && panel.isConnected) {
+              removePanel();
+            }
+            return;
+          } catch (e) {
+            console.warn('单帖同步复制回退异步通道:', e);
+          }
+        }
+      }
+
+      // 2) 异步通道（批量提取或含 TXT 附件）：在首个 await 之前同步注册 ClipboardItem Promise，保留 iOS Safari 剪贴板授权
+      let resolveClipBlob = null;
+      let rejectClipBlob = null;
+      let asyncClipboardTask = null;
+
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        const blobPromise = new Promise((resolve, reject) => {
+          resolveClipBlob = resolve;
+          rejectClipBlob = reject;
+        });
+        blobPromise.catch(() => {});
+        try {
+          asyncClipboardTask = navigator.clipboard.write([
+            new ClipboardItem({ 'text/plain': blobPromise })
+          ]);
+          asyncClipboardTask.catch(() => {});
+        } catch {
+          asyncClipboardTask = null;
+          resolveClipBlob = null;
+          rejectClipBlob = null;
+        }
       }
 
       const activeBtn = targetType === 'ed2k' ? btnFetchEd2k : (targetType === 'magnet' ? btnFetchMagnet : btnFetchAll);
@@ -719,9 +856,6 @@
 
       const allCollectedLinks = [];
       const allSeen = new Set();
-
-      const ed2kRegex = /ed2k:\/\/\|file\|.+?\|\d+\|[a-fA-F0-9]{32}\|(?:[^|\r\n"'<>]+\|)*\/?/gi;
-      const magnetRegex = /magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}(?:&[^\s"'<>]*)?/gi;
 
       for (let i = 0; i < selected.length; i++) {
         const item = selected[i];
@@ -733,21 +867,7 @@
             ? document.documentElement.outerHTML
             : await fetchContent(fetchUrl, location.href);
 
-          let ed2kMatches = html.match(ed2kRegex) || [];
-          let magnetMatches = html.match(magnetRegex) || [];
-
-          const parser = new DOMParser();
-          const doc = parser.parseFromString(html, 'text/html');
-
-          const txtLinks = Array.from(doc.querySelectorAll('a[href]'))
-            .filter(a => {
-              const href = a.getAttribute('href') || '';
-              const textContent = (a.textContent || '').toLowerCase();
-              return (href.includes('mod=attachment') && textContent.includes('.txt')) || href.toLowerCase().endsWith('.txt');
-            })
-            .map(a => absUrl(a.getAttribute('href')));
-
-          const uniqueTxtLinks = [...new Set(txtLinks)].filter(Boolean);
+          let { ed2kMatches, magnetMatches, uniqueTxtLinks } = parseHtmlAndFindLinks(html, fetchUrl, ed2kRegex, magnetRegex);
 
           if (uniqueTxtLinks.length > 0) {
             for (const [tIdx, txtUrl] of uniqueTxtLinks.entries()) {
@@ -820,21 +940,56 @@
       $$('button', panel).forEach(btn => btn.disabled = false);
       activeBtn.textContent = originalText;
 
-      const typeName = targetType === 'ed2k' ? 'ed2k' : (targetType === 'magnet' ? '磁力' : 'ed2k/磁力');
       if (allCollectedLinks.length > 0) {
         const resultText = allCollectedLinks.join('\n');
-        try {
-          await copyText(resultText);
+        let copied = false;
+
+        if (asyncClipboardTask && resolveClipBlob) {
+          try {
+            resolveClipBlob(new Blob([resultText], { type: 'text/plain' }));
+            await asyncClipboardTask;
+            copied = true;
+          } catch (e) {
+            console.warn('ClipboardItem 异步复制未通过:', e);
+          }
+        }
+
+        if (!copied) {
+          if (execCommandCopy(resultText)) {
+            copied = true;
+          } else if (typeof GM_setClipboard === 'function') {
+            try {
+              await GM_setClipboard(resultText);
+              if (!isIOS()) copied = true;
+            } catch (e) {
+              console.warn('GM_setClipboard 失败:', e);
+            }
+          }
+        }
+
+        if (copied) {
+          footer.style.color = '#bbb';
           footer.textContent = `提取完成：共复制 ${allCollectedLinks.length} 个纯净的 ${typeName} 链接到剪贴板。`;
           if (targetType === 'ed2k' && panel.isConnected) {
             removePanel();
           }
-        } catch (e) {
-          console.error(e);
+        } else if (isIOS()) {
+          pendingManualCopy = {
+            text: resultText,
+            targetType,
+            count: allCollectedLinks.length,
+            originalText,
+            btn: activeBtn
+          };
+          activeBtn.textContent = `点此复制 (${allCollectedLinks.length}条)`;
+          footer.style.color = '#81c784';
+          footer.textContent = `已提取 ${allCollectedLinks.length} 条 ${typeName}，请再点一次「${activeBtn.textContent}」写入剪贴板。`;
+        } else {
           downloadText(`grabbed_${targetType}.txt`, resultText);
           alert('剪贴板复制失败，已自动下载为 txt 文件。');
         }
       } else {
+        if (rejectClipBlob) rejectClipBlob(new Error('empty'));
         alert(`提取完成，未找到任何有效的 ${typeName} 链接。`);
       }
     }
