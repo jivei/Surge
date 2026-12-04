@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         98堂提取ED2K
 // @namespace    sehuatang.thread.filter
-// @version      1.3.2
-// @description  防盗链穿透+双引擎降级；深度扫描网页与TXT附件，【严格只提取】包含有效特征的ed2k与磁力链接，自动抛弃无用文本。
+// @version      1.3.3
+// @description  防盗链穿透+原生同源抓取；深度扫描网页与TXT附件，【严格只提取】包含有效特征的ed2k与磁力链接，自动抛弃无用文本。
 // @match        *://sehuatang.org/*
 // @match        *://*.sehuatang.org/*
 // @match        *://sehuatang.net/*
@@ -12,13 +12,10 @@
 // @include      *://sehuatang.*/*
 // @include      *://*.sehuatang.*/*
 // @grant        GM_setClipboard
-// @grant        GM_xmlhttpRequest
-// @connect      *
 // @run-at       document-end
-// @orginalURL   https://raw.githubusercontent.com/jivei/Surge/refs/heads/main/sehuatang.js
-// @updateURL    https://raw.githubusercontent.com/jivei/Surge/refs/heads/main/sehuatang.js
+// @downloadURL  https://raw.githubusercontent.com/jivei/Surge/refs/heads/main/SeHuaTang.user.js
+// @updateURL    https://raw.githubusercontent.com/jivei/Surge/refs/heads/main/SeHuaTang.user.js
 // ==/UserScript==
-
 
 (function () {
   'use strict';
@@ -124,11 +121,11 @@
     }
   }
 
-  function toDesktopFetchUrl(url) {
+  function cleanAttachmentUrl(url) {
     try {
-      const u = new URL(url);
-      if (u.searchParams.has('mobile')) {
-        u.searchParams.set('mobile', 'no');
+      const u = new URL(url, location.href);
+      if (/mod=attachment/i.test(u.search)) {
+        u.searchParams.delete('mobile');
       }
       return u.href;
     } catch {
@@ -473,34 +470,36 @@
     throw new Error('clipboard unavailable');
   }
 
-  function fetchContent(url, refererUrl) {
-    return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
+  // 纯原生同源 fetch（携带完整 Cookie 与同源 Referer，兼容 UTF-8 / GB18030，绝不卡死 iOS 篡改猴后台进程）
+  async function fetchContent(url, refererUrl) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      const opts = {
         method: 'GET',
-        url: url,
-        timeout: 15000,
-        headers: {
-          'Referer': refererUrl || location.href,
-          'User-Agent': navigator.userAgent,
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8',
-          'Accept-Language': navigator.language || 'zh-CN,zh;q=0.9',
-          'Cache-Control': 'max-age=0'
-        },
-        onload: function (res) {
-          if (res.status >= 200 && res.status < 400) {
-            resolve(res.responseText);
-          } else {
-            reject(new Error(`HTTP Status ${res.status}`));
+        credentials: 'include',
+        signal: controller.signal
+      };
+      if (refererUrl) {
+        try {
+          if (new URL(refererUrl, location.href).origin === location.origin) {
+            opts.referrer = new URL(refererUrl, location.href).href;
           }
-        },
-        onerror: function (err) {
-          reject(err);
-        },
-        ontimeout: function () {
-          reject(new Error('Request Timeout'));
-        }
-      });
-    });
+        } catch {}
+      }
+      const res = await fetch(url, opts);
+      if (!res.ok) {
+        throw new Error(`HTTP Status ${res.status}`);
+      }
+      const buf = await res.arrayBuffer();
+      try {
+        return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+      } catch {
+        return new TextDecoder('gb18030').decode(buf);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   function parseHtmlAndFindLinks(html, baseUrl, ed2kRegex, magnetRegex) {
@@ -513,9 +512,11 @@
       .filter(a => {
         const href = a.getAttribute('href') || '';
         const textContent = (a.textContent || '').toLowerCase();
-        return (href.includes('mod=attachment') && textContent.includes('.txt')) || href.toLowerCase().endsWith('.txt');
+        const nearText = (a.parentElement?.textContent || '').toLowerCase();
+        return (href.includes('mod=attachment') && (textContent.includes('.txt') || nearText.includes('.txt'))) ||
+          href.toLowerCase().endsWith('.txt');
       })
-      .map(a => absUrl(a.getAttribute('href'), baseUrl))
+      .map(a => cleanAttachmentUrl(absUrl(a.getAttribute('href'), baseUrl)))
       .filter(Boolean);
 
     return {
@@ -581,7 +582,7 @@
     header.className = 'tm-head';
 
     const titleWrap = document.createElement('div');
-    titleWrap.textContent = '纯净ed2k/磁力提取器 (v1.2.3)';
+    titleWrap.textContent = '纯净ed2k/磁力提取器 (v1.3.3)';
 
     const headActions = document.createElement('div');
     headActions.className = 'tm-head-actions';
@@ -862,43 +863,44 @@
         activeBtn.textContent = `提取中 (${i + 1}/${selected.length})...`;
 
         try {
-          const fetchUrl = toDesktopFetchUrl(item.url);
-          const html = (item.url === location.href && !/mobile=2/i.test(location.search))
+          const html = (item.url === location.href)
             ? document.documentElement.outerHTML
-            : await fetchContent(fetchUrl, location.href);
+            : await fetchContent(item.url, location.href);
 
-          let { ed2kMatches, magnetMatches, uniqueTxtLinks } = parseHtmlAndFindLinks(html, fetchUrl, ed2kRegex, magnetRegex);
+          let { ed2kMatches, magnetMatches, uniqueTxtLinks } = parseHtmlAndFindLinks(html, item.url, ed2kRegex, magnetRegex);
 
           if (uniqueTxtLinks.length > 0) {
             for (const [tIdx, txtUrl] of uniqueTxtLinks.entries()) {
               activeBtn.textContent = `提取中 (${i + 1}/${selected.length}) - 附件${tIdx + 1}...`;
               try {
-                let txtContent = await fetchContent(txtUrl, fetchUrl);
+                let txtContent = await fetchContent(txtUrl, item.url);
+                let txtEd2k = (txtContent || '').match(ed2kRegex) || [];
+                let txtMagnet = (txtContent || '').match(magnetRegex) || [];
 
-                // 双引擎防拦截机制
+                // 若移动端附件返回了中间下载确认页 HTML，自动追踪二级真实附件链接
                 const checkLower = (txtContent || '').trim().toLowerCase();
-                if (checkLower.startsWith('<!doctype') || checkLower.startsWith('<html') || checkLower.includes('人机验证')) {
-                  console.warn('请求被拦截，正在触发原生 fetch 降级穿透...', txtUrl);
-                  try {
-                    const nativeRes = await fetch(txtUrl, { credentials: 'include' });
-                    const nativeText = await nativeRes.text();
-                    if (!nativeText.trim().toLowerCase().startsWith('<html') && !nativeText.trim().toLowerCase().startsWith('<!doctype')) {
-                      txtContent = nativeText;
+                if (txtEd2k.length === 0 && txtMagnet.length === 0 && (checkLower.startsWith('<!doctype') || checkLower.startsWith('<html'))) {
+                  const subDoc = new DOMParser().parseFromString(txtContent, 'text/html');
+                  const subLink = Array.from(subDoc.querySelectorAll('a[href]')).find(a => {
+                    const h = a.getAttribute('href') || '';
+                    return h.includes('mod=attachment') || h.toLowerCase().endsWith('.txt');
+                  });
+                  if (subLink) {
+                    const realUrl = cleanAttachmentUrl(absUrl(subLink.getAttribute('href'), txtUrl));
+                    if (realUrl && realUrl !== txtUrl) {
+                      const realContent = await fetchContent(realUrl, txtUrl);
+                      txtEd2k = (realContent || '').match(ed2kRegex) || [];
+                      txtMagnet = (realContent || '').match(magnetRegex) || [];
                     }
-                  } catch (e) {
-                    console.error('原生 fetch 也失败:', e);
                   }
                 }
 
-                const txtEd2k = (txtContent || '').match(ed2kRegex) || [];
-                const txtMagnet = (txtContent || '').match(magnetRegex) || [];
                 ed2kMatches = ed2kMatches.concat(txtEd2k);
                 magnetMatches = magnetMatches.concat(txtMagnet);
-
               } catch (err) {
                 console.error('TXT附件获取失败:', txtUrl, err);
               }
-              await new Promise(r => setTimeout(r, 400));
+              await new Promise(r => setTimeout(r, 300));
             }
           }
 
@@ -933,7 +935,7 @@
         }
 
         if (item.url !== location.href) {
-          await new Promise(r => setTimeout(r, 600));
+          await new Promise(r => setTimeout(r, 500));
         }
       }
 
