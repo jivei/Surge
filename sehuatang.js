@@ -15,6 +15,8 @@
 // @grant        GM_xmlhttpRequest
 // @connect      *
 // @run-at       document-end
+// @orginalURL   https://raw.githubusercontent.com/jivei/Surge/refs/heads/main/sehuatang.js
+// @updateURL    https://raw.githubusercontent.com/jivei/Surge/refs/heads/main/sehuatang.js
 // ==/UserScript==
 
 (function () {
