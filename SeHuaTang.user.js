@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         98堂提取ED2K
 // @namespace    sehuatang.thread.filter
-// @version      1.3.3
+// @version      1.4
 // @description  防盗链穿透+原生同源抓取；深度扫描网页与TXT附件，【严格只提取】包含有效特征的ed2k与磁力链接，自动抛弃无用文本。
 // @match        *://sehuatang.org/*
 // @match        *://*.sehuatang.org/*
@@ -537,7 +537,7 @@
     const btn = document.getElementById(LAUNCHER_ID);
     if (!btn) return;
     if (isThreadUrl(location.href) && count === 1) {
-      btn.textContent = '提取当前帖 资源';
+      btn.textContent = '提取';
     } else {
       btn.textContent = count > 0 ? `批量提取 (${count})` : '提取器 (未发现目标)';
     }
