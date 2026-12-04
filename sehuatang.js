@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name         98堂终极3端提取无提示版
+// @name         98堂提取ED2K
 // @namespace    local.sehuatang.thread.filter
 // @version      1.3.1
 // @description  防盗链穿透+双引擎降级；深度扫描网页与TXT附件，【严格只提取】包含有效特征的ed2k与磁力链接，自动抛弃无用文本。
